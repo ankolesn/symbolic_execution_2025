@@ -106,6 +106,29 @@ type SymbolicExpression interface {
 	Accept(visitor Visitor) interface{}
 }
 
+type ConditionalExpression struct {
+	Condition SymbolicExpression
+	ThenExpr  SymbolicExpression
+	ElseExpr  SymbolicExpression
+}
+
+func (c *ConditionalExpression) String() string {
+	return fmt.Sprintf("if %s then %s else %s",
+		c.Condition.String(), c.ThenExpr.String(), c.ElseExpr.String())
+}
+
+func (c *ConditionalExpression) GetType() ExpressionType {
+	return c.ThenExpr.Type()
+}
+
+func NewConditionalExpression(cond, thenExpr, elseExpr SymbolicExpression) *ConditionalExpression {
+	return &ConditionalExpression{
+		Condition: cond,
+		ThenExpr:  thenExpr,
+		ElseExpr:  elseExpr,
+	}
+}
+
 // SymbolicVariable представляет символьную переменную
 type SymbolicVariable struct {
 	Name     string
@@ -192,11 +215,41 @@ type BinaryOperation struct {
 	Operator BinaryOperator
 }
 
-// NewBinaryOperation создаёт новую бинарную операцию
 func NewBinaryOperation(left, right SymbolicExpression, op BinaryOperator) *BinaryOperation {
+	fmt.Printf("DEBUG NewBinaryOperation:\n")
+	fmt.Printf("  Left: %T %v (Type: %v)\n", left, left, left.Type())
+	fmt.Printf("  Right: %T %v (Type: %v)\n", right, right, right.Type())
+	fmt.Printf("  Operator: %v\n", op)
+
+	if left.Type() != right.Type() {
+		if op == EQ || op == NE {
+			leftIsRef := left.Type() == RefType
+			rightIsRef := right.Type() == RefType
+
+			var leftIsZero bool
+			var rightIsZero bool
+
+			if intConst, ok := left.(*IntConstant); ok {
+				leftIsZero = intConst.Value == 0
+			}
+			if intConst, ok := right.(*IntConstant); ok {
+				rightIsZero = intConst.Value == 0
+			}
+
+			if !((leftIsRef && rightIsZero) || (rightIsRef && leftIsZero)) {
+				panic(fmt.Sprintf("Операторы сравнения требуют операнды одного типа: %s vs %s",
+					left.Type(), right.Type()))
+			}
+		} else {
+			panic(fmt.Sprintf("Операторы сравнения требуют операнды одного типа: %s vs %s",
+				left.Type(), right.Type()))
+		}
+	}
+
 	switch op {
 	case ADD, SUB, MUL, DIV, MOD:
 		if left.Type() != IntType || right.Type() != IntType {
+			fmt.Printf("ERROR: Left type: %v, Right type: %v\n", left.Type(), right.Type())
 			panic("Арифметические операции требуют целочисленные операнды")
 		}
 	case EQ, NE:

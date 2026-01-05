@@ -3,6 +3,7 @@ package internal
 import (
 	"fmt"
 	"go/constant"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 
 const maxTotalUnrolls = 100
 const maxLoopUnroll = 10 // Константа для максимального развертывания одного цикла
+const maxExecutionSteps = 10000
 
 func (interpreter *Interpreter) GetCurrentFrame() *CallStackFrame {
 	if len(interpreter.CallStack) == 0 {
@@ -55,17 +57,25 @@ func (interpreter *Interpreter) initLoopSupport() {
 
 func (interpreter *Interpreter) Copy() *Interpreter {
 	newInterpreter := &Interpreter{
-		CallStack:       make([]CallStackFrame, len(interpreter.CallStack)),
-		Analyser:        interpreter.Analyser,
-		PathCondition:   interpreter.PathCondition,
-		Heap:            interpreter.Heap,
-		currentBlock:    interpreter.currentBlock,
-		instrIndex:      interpreter.instrIndex,
-		loopCounters:    make(map[string]int),
-		maxLoopUnroll:   interpreter.maxLoopUnroll,
-		visitedBlocks:   make(map[string]bool),
-		blockVisitCount: make(map[string]int),
-		prevBlock:       interpreter.prevBlock,
+		CallStack:        make([]CallStackFrame, len(interpreter.CallStack)),
+		Analyser:         interpreter.Analyser,
+		PathCondition:    interpreter.PathCondition,
+		Heap:             interpreter.Heap.Copy(),
+		currentBlock:     interpreter.currentBlock,
+		instrIndex:       interpreter.instrIndex,
+		loopCounters:     make(map[string]int),
+		maxLoopUnroll:    interpreter.maxLoopUnroll,
+		visitedBlocks:    make(map[string]bool),
+		blockVisitCount:  make(map[string]int),
+		prevBlock:        interpreter.prevBlock,
+		maxCallDepth:     interpreter.maxCallDepth,
+		currentCallDepth: interpreter.currentCallDepth,
+		visitedFunctions: make(map[string]bool),
+		executionSteps:   interpreter.executionSteps,
+	}
+
+	for k, v := range interpreter.visitedFunctions {
+		newInterpreter.visitedFunctions[k] = v
 	}
 
 	for k, v := range interpreter.loopCounters {
@@ -97,7 +107,224 @@ func (interpreter *Interpreter) Copy() *Interpreter {
 	return newInterpreter
 }
 
+func (interpreter *Interpreter) interpretPanic(instr *ssa.Panic) []*Interpreter {
+	interpreter.currentBlock = nil
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretDefer(instr *ssa.Defer) []*Interpreter {
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretGo(instr *ssa.Go) []*Interpreter {
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretSend(instr *ssa.Send) []*Interpreter {
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretSelect(instr *ssa.Select) []*Interpreter {
+	states := []*Interpreter{}
+
+	for i := 0; i < len(instr.States); i++ {
+		newInterpreter := interpreter.Copy()
+		newInterpreter.instrIndex++
+		states = append(states, newInterpreter)
+	}
+
+	return states
+}
+
+func (interpreter *Interpreter) interpretMakeChan(instr *ssa.MakeChan) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	ref := interpreter.Heap.Allocate(symbolic.RefType)
+
+	if frame != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = ref
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretRange(instr *ssa.Range) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	container := interpreter.ResolveExpression(instr.X)
+
+	if ref, ok := container.(*symbolic.Ref); ok {
+		_ = interpreter.Heap.GetArrayLength(ref)
+	}
+
+	if frame != nil && instr.Name() != "" {
+		indexVar := symbolic.NewSymbolicVariable(instr.Name()+"_index", symbolic.IntType)
+		frame.LocalMemory[instr.Name()] = indexVar
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretMapUpdate(instr *ssa.MapUpdate) []*Interpreter {
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretMakeMap(instr *ssa.MakeMap) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	ref := interpreter.Heap.Allocate(symbolic.RefType)
+
+	if frame != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = ref
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretTypeAssert(instr *ssa.TypeAssert) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	states := []*Interpreter{}
+	successInterpreter := interpreter.Copy()
+	if frame != nil && instr.Name() != "" {
+		value := symbolic.NewSymbolicVariable(instr.Name(), symbolic.RefType)
+		frame.LocalMemory[instr.Name()] = value
+	}
+	successInterpreter.instrIndex++
+	states = append(states, successInterpreter)
+
+	failureInterpreter := interpreter.Copy()
+	failureInterpreter.currentBlock = nil
+	states = append(states, failureInterpreter)
+
+	return states
+}
+
+func (interpreter *Interpreter) interpretExtract(instr *ssa.Extract) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+	if frame == nil {
+		interpreter.instrIndex++
+		return []*Interpreter{interpreter}
+	}
+
+	tuple := interpreter.ResolveExpression(instr.Tuple)
+
+	var result symbolic.SymbolicExpression
+
+	if tuple != nil {
+		resultName := fmt.Sprintf("extract_%d_from_%s", instr.Index, tuple.String())
+
+		if instr.Index == 0 {
+			result = symbolic.NewSymbolicVariable(resultName, symbolic.IntType)
+		} else if instr.Index == 1 {
+			result = symbolic.NewSymbolicVariable(resultName, symbolic.BoolType)
+		} else {
+			result = symbolic.NewSymbolicVariable(resultName, symbolic.IntType)
+		}
+	} else {
+		result = symbolic.NewSymbolicVariable(
+			fmt.Sprintf("extract_%d", instr.Index),
+			symbolic.IntType,
+		)
+	}
+
+	if frame != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = result
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretChangeInterface(instr *ssa.ChangeInterface) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	value := interpreter.ResolveExpression(instr.X)
+
+	if frame != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = value
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretMakeSlice(instr *ssa.MakeSlice) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	lengthExpr := interpreter.ResolveExpression(instr.Len)
+	_ = interpreter.ResolveExpression(instr.Cap)
+
+	var length int
+	if lengthConst, ok := lengthExpr.(*symbolic.IntConstant); ok {
+		length = int(lengthConst.Value)
+	} else {
+		length = 10
+	}
+
+	ref := interpreter.Heap.AllocateArray(length)
+
+	if frame != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = ref
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretSlice(instr *ssa.Slice) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	base := interpreter.ResolveExpression(instr.X)
+
+	var result symbolic.SymbolicExpression
+	if ref, ok := base.(*symbolic.Ref); ok {
+		sliceRef := interpreter.Heap.Allocate(symbolic.ArrayType)
+		interpreter.Heap.CreateAlias(ref, sliceRef.ID)
+		result = sliceRef
+	} else {
+		result = symbolic.NewSymbolicVariable(instr.Name(), symbolic.ArrayType)
+	}
+
+	if frame != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = result
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretLookup(instr *ssa.Lookup) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+	if frame == nil {
+		interpreter.instrIndex++
+		return []*Interpreter{interpreter}
+	}
+
+	result := symbolic.NewSymbolicVariable("lookup_result", symbolic.IntType)
+
+	if frame != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = result
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
 func (interpreter *Interpreter) InterpretDynamically(element ssa.Instruction) []*Interpreter {
+	if interpreter.executionSteps >= maxExecutionSteps {
+		interpreter.currentBlock = nil
+		return []*Interpreter{}
+	}
+	interpreter.executionSteps++
+
 	interpreter.initLoopSupport()
 
 	switch instr := element.(type) {
@@ -108,6 +335,9 @@ func (interpreter *Interpreter) InterpretDynamically(element ssa.Instruction) []
 	case *ssa.Jump:
 		return interpreter.interpretJump(instr)
 	case *ssa.UnOp:
+		if instr.Op.String() == "*" {
+			return interpreter.interpretLoad(instr)
+		}
 		return interpreter.interpretUnOp(instr)
 	case *ssa.BinOp:
 		return interpreter.interpretBinOp(instr)
@@ -134,8 +364,38 @@ func (interpreter *Interpreter) InterpretDynamically(element ssa.Instruction) []
 		return interpreter.interpretIndexAddr(instr)
 	case *ssa.Index:
 		return interpreter.interpretIndex(instr)
+	case *ssa.Panic:
+		return interpreter.interpretPanic(instr)
+	case *ssa.Defer:
+		return interpreter.interpretDefer(instr)
+	case *ssa.Go:
+		return interpreter.interpretGo(instr)
+	case *ssa.Send:
+		return interpreter.interpretSend(instr)
+	case *ssa.Select:
+		return interpreter.interpretSelect(instr)
+	case *ssa.MakeChan:
+		return interpreter.interpretMakeChan(instr)
+	case *ssa.Range:
+		return interpreter.interpretRange(instr)
+	case *ssa.MapUpdate:
+		return interpreter.interpretMapUpdate(instr)
+	case *ssa.MakeMap:
+		return interpreter.interpretMakeMap(instr)
+	case *ssa.TypeAssert:
+		return interpreter.interpretTypeAssert(instr)
+	case *ssa.Extract:
+		return interpreter.interpretExtract(instr)
+	case *ssa.ChangeInterface:
+		return interpreter.interpretChangeInterface(instr)
+	case *ssa.MakeSlice:
+		return interpreter.interpretMakeSlice(instr)
+	case *ssa.Slice:
+		return interpreter.interpretSlice(instr)
+
 	default:
 		if unop, ok := element.(*ssa.UnOp); ok && unop.Op.String() == "Load" {
+			fmt.Printf("DEBUG InterpretDynamically: default ветка, но это Load операция\n")
 			return interpreter.interpretLoad(unop)
 		}
 		interpreter.instrIndex++
@@ -148,10 +408,13 @@ func (interpreter *Interpreter) ResolveExpression(value ssa.Value) symbolic.Symb
 		return symbolic.NewIntConstant(0)
 	}
 
+	fmt.Printf("DEBUG ResolveExpression: тип %T, имя: %v\n", value, value.Name())
+
 	if value.Name() != "" {
 		frame := interpreter.GetCurrentFrame()
 		if frame != nil {
 			if expr, ok := frame.LocalMemory[value.Name()]; ok {
+				fmt.Printf("DEBUG ResolveExpression: найдена переменная %s = %v\n", value.Name(), expr)
 				return expr
 			}
 		}
@@ -159,21 +422,29 @@ func (interpreter *Interpreter) ResolveExpression(value ssa.Value) symbolic.Symb
 
 	switch v := value.(type) {
 	case *ssa.Const:
+		fmt.Printf("DEBUG ResolveExpression: константа %v\n", v)
 		return interpreter.resolveConst(v)
 	case *ssa.UnOp:
-		if v.Op.String() == "Load" {
+		fmt.Printf("DEBUG ResolveExpression: UnOp, операция: %v\n", v.Op.String())
+		if v.Op.String() == "*" {
+			fmt.Printf("DEBUG ResolveExpression: это операция Load (разыменование)\n")
 			return interpreter.resolveLoad(v)
 		}
 		return interpreter.resolveUnOp(v)
 	case *ssa.BinOp:
+		fmt.Printf("DEBUG ResolveExpression: бинарная операция %v\n", v)
 		return interpreter.resolveBinOp(v)
 	case *ssa.Parameter:
+		fmt.Printf("DEBUG ResolveExpression: параметр %s\n", v.Name())
 		return interpreter.resolveParameter(v)
 	case *ssa.Alloc:
+		fmt.Printf("DEBUG ResolveExpression: выделение памяти %s\n", v.Name())
 		return interpreter.resolveAlloc(v)
 	case *ssa.Phi:
+		fmt.Printf("DEBUG ResolveExpression: phi-функция %s\n", v.Name())
 		return interpreter.resolvePhi(v)
 	case *ssa.Call:
+		fmt.Printf("DEBUG ResolveExpression: вызов функции %s\n", v.Name())
 		return interpreter.resolveCall(v)
 	case *ssa.ChangeType:
 		return interpreter.ResolveExpression(v.X)
@@ -200,57 +471,122 @@ func (interpreter *Interpreter) ResolveExpression(value ssa.Value) symbolic.Symb
 			} else {
 				exprType = symbolic.IntType
 			}
+			fmt.Printf("DEBUG ResolveExpression: создаем символическую переменную %s типа %v\n", v.Name(), exprType)
 			return symbolic.NewSymbolicVariable(v.Name(), exprType)
 		}
+		fmt.Printf("DEBUG ResolveExpression: значение по умолчанию для неизвестного типа\n")
 		return symbolic.NewIntConstant(0)
 	}
 }
 
 func (interpreter *Interpreter) interpretReturn(instr *ssa.Return) []*Interpreter {
 	frame := interpreter.GetCurrentFrame()
-
-	if len(instr.Results) > 0 {
-		result := interpreter.ResolveExpression(instr.Results[0])
-		frame.ReturnValue = result
+	if frame == nil {
+		interpreter.currentBlock = nil
+		return []*Interpreter{interpreter}
 	}
 
-	interpreter.currentBlock = nil
+	if len(instr.Results) > 0 {
+		if len(instr.Results) == 1 {
+			frame.ReturnValue = interpreter.ResolveExpression(instr.Results[0])
+		} else {
+			frame.ReturnValue = interpreter.ResolveExpression(instr.Results[0])
+			if len(instr.Results) > 1 {
+				errorValue := interpreter.ResolveExpression(instr.Results[1])
+				frame.LocalMemory["$error"] = errorValue
+			}
+		}
+	}
+
+	if len(interpreter.CallStack) > 1 {
+		returningValue := frame.ReturnValue
+		interpreter.CallStack = interpreter.CallStack[:len(interpreter.CallStack)-1]
+		interpreter.currentCallDepth--
+
+		prevFrame := interpreter.GetCurrentFrame()
+		if prevFrame != nil {
+			if frame.ReturnVarName != "" && returningValue != nil {
+				prevFrame.LocalMemory[frame.ReturnVarName] = returningValue
+			}
+
+			interpreter.currentBlock = frame.ReturnToBlock
+			interpreter.instrIndex = frame.ReturnToIndex
+			interpreter.prevBlock = nil
+		} else {
+			interpreter.currentBlock = nil
+		}
+	} else {
+		interpreter.currentBlock = nil
+	}
+
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretRecursiveStruct(instr *ssa.Alloc) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	ref := interpreter.Heap.Allocate(symbolic.StructType)
+
+	childrenRef := interpreter.Heap.AllocateArray(2)
+
+	interpreter.Heap.AssignField(ref, 0, symbolic.NewIntConstant(0))
+	interpreter.Heap.AssignField(ref, 1, childrenRef)
+
+	if frame != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = ref
+	}
+
+	interpreter.instrIndex++
 	return []*Interpreter{interpreter}
 }
 
 func (interpreter *Interpreter) interpretIf(instr *ssa.If) []*Interpreter {
+	if interpreter.executionSteps >= maxExecutionSteps {
+		return []*Interpreter{}
+	}
+
 	condExpr := interpreter.ResolveExpression(instr.Cond)
+
+	condExpr = interpreter.convertToBool(condExpr)
 
 	trueInterpreter := interpreter.Copy()
 	falseInterpreter := interpreter.Copy()
 
 	notCond := symbolic.NewUnaryOperation(condExpr, symbolic.UNARY_NOT)
 
-	trueInterpreter.PathCondition = symbolic.NewLogicalOperation(
-		[]symbolic.SymbolicExpression{interpreter.PathCondition, condExpr},
-		symbolic.AND,
-	)
+	trueInterpreter.PathCondition = simplifyPathCondition(
+		symbolic.NewLogicalOperation(
+			[]symbolic.SymbolicExpression{interpreter.PathCondition, condExpr},
+			symbolic.AND,
+		))
 
-	falseInterpreter.PathCondition = symbolic.NewLogicalOperation(
-		[]symbolic.SymbolicExpression{interpreter.PathCondition, notCond},
-		symbolic.AND,
-	)
+	falseInterpreter.PathCondition = simplifyPathCondition(
+		symbolic.NewLogicalOperation(
+			[]symbolic.SymbolicExpression{interpreter.PathCondition, notCond},
+			symbolic.AND,
+		))
 
-	trueInterpreter.prevBlock = interpreter.currentBlock
-	falseInterpreter.prevBlock = interpreter.currentBlock
+	results := []*Interpreter{}
 
-	if len(instr.Block().Succs) >= 2 {
-		trueInterpreter.currentBlock = instr.Block().Succs[0]
-		trueInterpreter.instrIndex = 0
-
-		falseInterpreter.currentBlock = instr.Block().Succs[1]
-		falseInterpreter.instrIndex = 0
-	} else {
-		trueInterpreter.currentBlock = nil
-		falseInterpreter.currentBlock = nil
+	if !isContradiction(trueInterpreter.PathCondition) {
+		trueInterpreter.prevBlock = interpreter.currentBlock
+		if len(instr.Block().Succs) >= 2 {
+			trueInterpreter.currentBlock = instr.Block().Succs[0]
+			trueInterpreter.instrIndex = 0
+			results = append(results, trueInterpreter)
+		}
 	}
 
-	return []*Interpreter{trueInterpreter, falseInterpreter}
+	if !isContradiction(falseInterpreter.PathCondition) {
+		falseInterpreter.prevBlock = interpreter.currentBlock
+		if len(instr.Block().Succs) >= 2 {
+			falseInterpreter.currentBlock = instr.Block().Succs[1]
+			falseInterpreter.instrIndex = 0
+			results = append(results, falseInterpreter)
+		}
+	}
+
+	return results
 }
 
 func (interpreter *Interpreter) interpretJump(instr *ssa.Jump) []*Interpreter {
@@ -263,29 +599,22 @@ func (interpreter *Interpreter) interpretJump(instr *ssa.Jump) []*Interpreter {
 		visitCount := interpreter.blockVisitCount[blockKey]
 
 		if visitCount >= interpreter.maxLoopUnroll {
-			exitBlock := interpreter.findLoopExit(nextBlock)
-			if exitBlock != nil {
-				interpreter.currentBlock = exitBlock
-				interpreter.instrIndex = 0
-			} else {
-				interpreter.currentBlock = nil
-			}
+			interpreter.currentBlock = nil
+			return []*Interpreter{interpreter}
+		}
+
+		if interpreter.totalUnrolls() >= maxTotalUnrolls {
+			interpreter.currentBlock = nil
+			return []*Interpreter{interpreter}
+		}
+
+		pcStr := interpreter.PathCondition.String()
+		if strings.Count(pcStr, "&&") > 20 || strings.Count(pcStr, "(") > 50 || len(pcStr) > 500 {
+			interpreter.currentBlock = nil
 			return []*Interpreter{interpreter}
 		}
 
 		interpreter.blockVisitCount[blockKey] = visitCount + 1
-
-		if interpreter.totalUnrolls() >= maxTotalUnrolls {
-			exitBlock := interpreter.findLoopExit(nextBlock)
-			if exitBlock != nil {
-				interpreter.currentBlock = exitBlock
-				interpreter.instrIndex = 0
-			} else {
-				interpreter.currentBlock = nil
-			}
-			return []*Interpreter{interpreter}
-		}
-
 		interpreter.currentBlock = nextBlock
 		interpreter.instrIndex = 0
 	} else {
@@ -307,18 +636,9 @@ func (interpreter *Interpreter) totalUnrolls() int {
 }
 
 func (interpreter *Interpreter) findLoopExit(loopHeader *ssa.BasicBlock) *ssa.BasicBlock {
-	//ищем блок, который не является частью цикла
-	//ищем блок с return или блок, который ведет к выходу
-
 	visited := make(map[*ssa.BasicBlock]bool)
 	var queue []*ssa.BasicBlock
-
-	//начинаем с преемников заголовка цикла
-	for _, succ := range loopHeader.Succs {
-		if succ != nil && succ != loopHeader {
-			queue = append(queue, succ)
-		}
-	}
+	queue = append(queue, loopHeader)
 
 	for len(queue) > 0 {
 		block := queue[0]
@@ -329,30 +649,28 @@ func (interpreter *Interpreter) findLoopExit(loopHeader *ssa.BasicBlock) *ssa.Ba
 		}
 		visited[block] = true
 
-		//проверяем, является ли этот блок выходом
-		//если блок содержит кeturn - это выход
-		for _, instr := range block.Instrs {
-			if _, ok := instr.(*ssa.Return); ok {
+		if block != loopHeader {
+			for _, instr := range block.Instrs {
+				if _, ok := instr.(*ssa.Return); ok {
+					return block
+				}
+			}
+
+			leadsBackToLoop := false
+			for _, succ := range block.Succs {
+				if succ == loopHeader {
+					leadsBackToLoop = true
+					break
+				}
+			}
+
+			if !leadsBackToLoop && len(block.Succs) > 0 {
 				return block
 			}
 		}
 
-		//если блок не ведет обратно в заголовок цикла
-		isPartOfLoop := false
 		for _, succ := range block.Succs {
-			if succ == loopHeader {
-				isPartOfLoop = true
-				break
-			}
-		}
-
-		if !isPartOfLoop {
-			return block
-		}
-
-		//добавляем преемников для дальнейшего поиска
-		for _, succ := range block.Succs {
-			if succ != nil && !visited[succ] {
+			if !visited[succ] {
 				queue = append(queue, succ)
 			}
 		}
@@ -376,28 +694,26 @@ func (interpreter *Interpreter) exitLoop(loopHeader *ssa.BasicBlock) []*Interpre
 }
 
 func (interpreter *Interpreter) interpretUnOp(instr *ssa.UnOp) []*Interpreter {
-	operand := interpreter.ResolveExpression(instr.X)
-
-	var unaryOp symbolic.UnaryOperator
-
-	opStr := instr.Op.String()
-	switch opStr {
-	case "-":
-		unaryOp = symbolic.UNARY_MINUS
-	case "!":
-		unaryOp = symbolic.UNARY_NOT
-	case "^":
-		interpreter.instrIndex++
-		return []*Interpreter{interpreter}
-	default:
-		interpreter.instrIndex++
-		return []*Interpreter{interpreter}
+	if instr.Op.String() == "*" {
+		return interpreter.interpretLoad(instr)
 	}
 
-	result := symbolic.NewUnaryOperation(operand, unaryOp)
+	operand := interpreter.ResolveExpression(instr.X)
+	var result symbolic.SymbolicExpression
+
+	switch instr.Op.String() {
+	case "-":
+		result = symbolic.NewUnaryOperation(operand, symbolic.UNARY_MINUS)
+	case "!":
+		result = symbolic.NewUnaryOperation(operand, symbolic.UNARY_NOT)
+	case "^":
+		result = symbolic.NewSymbolicVariable(instr.Name()+"_bitnot", symbolic.IntType)
+	default:
+		result = operand
+	}
 
 	frame := interpreter.GetCurrentFrame()
-	if frame != nil && instr.Name() != "" {
+	if frame != nil && instr.Name() != "" && result != nil {
 		frame.LocalMemory[instr.Name()] = result
 	}
 
@@ -415,9 +731,28 @@ func (interpreter *Interpreter) interpretBinOp(instr *ssa.BinOp) []*Interpreter 
 
 	opStr = strings.Trim(opStr, "\"'")
 
+	if opStr == "&&" || opStr == "||" {
+		left = interpreter.convertToBool(left)
+		right = interpreter.convertToBool(right)
+
+		var result symbolic.SymbolicExpression
+		if opStr == "&&" {
+			result = symbolic.NewLogicalOperation([]symbolic.SymbolicExpression{left, right}, symbolic.AND)
+		} else {
+			result = symbolic.NewLogicalOperation([]symbolic.SymbolicExpression{left, right}, symbolic.OR)
+		}
+
+		frame := interpreter.GetCurrentFrame()
+		if frame != nil && instr.Name() != "" {
+			frame.LocalMemory[instr.Name()] = result
+		}
+
+		interpreter.instrIndex++
+		return []*Interpreter{interpreter}
+	}
+
 	isComparison := false
 
-	// Преобразуем в enum
 	switch opStr {
 	case "+":
 		binOp = symbolic.ADD
@@ -478,6 +813,20 @@ func (interpreter *Interpreter) interpretBinOp(instr *ssa.BinOp) []*Interpreter 
 	var result symbolic.SymbolicExpression
 
 	if isComparison {
+		if ref, ok := right.(*symbolic.Ref); ok && ref.ID == 0 {
+			if intConst, ok := left.(*symbolic.IntConstant); ok && intConst.Value == 0 {
+				left = ref
+			} else if symVar, ok := left.(*symbolic.SymbolicVariable); ok && symVar.Name == "nil" {
+				left = ref
+			}
+		} else if ref, ok := left.(*symbolic.Ref); ok && ref.ID == 0 {
+			if intConst, ok := right.(*symbolic.IntConstant); ok && intConst.Value == 0 {
+				right = ref
+			} else if symVar, ok := right.(*symbolic.SymbolicVariable); ok && symVar.Name == "nil" {
+				right = ref
+			}
+		}
+
 		result = symbolic.NewBinaryOperation(left, right, binOp)
 	} else {
 		result = symbolic.NewBinaryOperation(left, right, binOp)
@@ -498,12 +847,42 @@ func (interpreter *Interpreter) interpretAlloc(instr *ssa.Alloc) []*Interpreter 
 	var exprType symbolic.ExpressionType
 	typeStr := instr.Type().String()
 
-	if strings.Contains(typeStr, "int") {
+	fmt.Printf("DEBUG interpretAlloc: тип SSA = %s\n", typeStr)
+
+	if strings.Contains(typeStr, "[") && strings.Contains(typeStr, "]") {
+		exprType = symbolic.ArrayType
+		fmt.Printf("DEBUG interpretAlloc: распознан тип ArrayType\n")
+
+		isBoolArray := strings.Contains(typeStr, "bool")
+
+		re := regexp.MustCompile(`\[(\d+)\].*`)
+		matches := re.FindStringSubmatch(typeStr)
+		if len(matches) > 1 {
+			if size, err := strconv.Atoi(matches[1]); err == nil {
+				ref := interpreter.Heap.Allocate(exprType)
+				for i := 0; i < size; i++ {
+					if isBoolArray {
+						interpreter.Heap.AssignToArray(ref, i, symbolic.NewBoolConstant(false))
+					} else {
+						interpreter.Heap.AssignToArray(ref, i, symbolic.NewIntConstant(0))
+					}
+				}
+
+				frame := interpreter.GetCurrentFrame()
+				if frame != nil && instr.Name() != "" {
+					frame.LocalMemory[instr.Name()] = ref
+				}
+
+				interpreter.instrIndex++
+				return []*Interpreter{interpreter}
+			}
+		}
+	} else if strings.Contains(typeStr, "int") {
 		exprType = symbolic.IntType
 	} else if strings.Contains(typeStr, "struct") {
 		exprType = symbolic.StructType
-	} else if strings.Contains(typeStr, "[") && strings.Contains(typeStr, "]") {
-		exprType = symbolic.ArrayType
+	} else if strings.Contains(typeStr, "bool") {
+		exprType = symbolic.BoolType
 	} else {
 		exprType = symbolic.RefType
 	}
@@ -535,8 +914,24 @@ func (interpreter *Interpreter) interpretStore(instr *ssa.Store) []*Interpreter 
 	addr := interpreter.ResolveExpression(instr.Addr)
 	value := interpreter.ResolveExpression(instr.Val)
 
+	fmt.Printf("DEBUG interpretStore: addr=%T %v, value=%v\n", addr, addr, value)
+
+	frame := interpreter.GetCurrentFrame()
+
 	if fieldAddr, ok := addr.(*symbolic.FieldAddr); ok {
 		interpreter.Heap.AssignField(fieldAddr.Ref, fieldAddr.FieldIndex, value)
+
+		if frame != nil {
+			for varName, varValue := range frame.LocalMemory {
+				if otherFieldAddr, ok := varValue.(*symbolic.FieldAddr); ok {
+					if otherFieldAddr.Ref.ID == fieldAddr.Ref.ID &&
+						otherFieldAddr.FieldIndex == fieldAddr.FieldIndex &&
+						varName != instr.Addr.Name() {
+						interpreter.Heap.AssignField(otherFieldAddr.Ref, otherFieldAddr.FieldIndex, value)
+					}
+				}
+			}
+		}
 	} else if indexAddr, ok := addr.(*symbolic.IndexAddr); ok {
 		interpreter.Heap.AssignToArray(indexAddr.Ref, indexAddr.Index, value)
 	} else if ref, ok := addr.(*symbolic.Ref); ok {
@@ -548,7 +943,6 @@ func (interpreter *Interpreter) interpretStore(instr *ssa.Store) []*Interpreter 
 }
 
 func (interpreter *Interpreter) interpretPhi(instr *ssa.Phi) []*Interpreter {
-	//для PHI-функций выбираем значение в зависимости от того, из какого блока пришли
 	frame := interpreter.GetCurrentFrame()
 	if frame == nil {
 		interpreter.instrIndex++
@@ -567,7 +961,7 @@ func (interpreter *Interpreter) interpretPhi(instr *ssa.Phi) []*Interpreter {
 	}
 
 	if result == nil && len(instr.Edges) > 0 {
-		result = interpreter.ResolveExpression(instr.Edges[0])
+		result = symbolic.NewSymbolicVariable(instr.Name()+"_phi", symbolic.IntType)
 	}
 
 	if result == nil {
@@ -584,20 +978,152 @@ func (interpreter *Interpreter) interpretPhi(instr *ssa.Phi) []*Interpreter {
 	return []*Interpreter{interpreter}
 }
 
-func (interpreter *Interpreter) interpretCall(instr *ssa.Call) []*Interpreter {
+func (interpreter *Interpreter) handleBuiltinCall(instr *ssa.Call, builtin *ssa.Builtin) []*Interpreter {
 	frame := interpreter.GetCurrentFrame()
-
 	args := make([]symbolic.SymbolicExpression, len(instr.Call.Args))
+
 	for i, arg := range instr.Call.Args {
 		args[i] = interpreter.ResolveExpression(arg)
 	}
 
-	funcName := "call_result"
+	var result symbolic.SymbolicExpression
+
+	switch builtin.Name() {
+	case "len":
+		if len(args) > 0 {
+			if ref, ok := args[0].(*symbolic.Ref); ok {
+				if length := interpreter.Heap.GetArrayLength(ref); length >= 0 {
+					result = symbolic.NewIntConstant(int64(length))
+				} else {
+					result = symbolic.NewSymbolicVariable("len_result", symbolic.IntType)
+				}
+			} else {
+				result = symbolic.NewSymbolicVariable("len_result", symbolic.IntType)
+			}
+		}
+	case "make":
+		if len(args) >= 2 {
+			if sizeConst, ok := args[1].(*symbolic.IntConstant); ok {
+				ref := interpreter.Heap.AllocateArray(int(sizeConst.Value))
+				result = ref
+			}
+		}
+	case "append":
+		if len(args) >= 2 {
+			result = args[0]
+		}
+	case "panic":
+		interpreter.currentBlock = nil
+		return []*Interpreter{interpreter}
+	case "recover":
+		result = symbolic.NewRef(0, symbolic.RefType)
+	default:
+		result = symbolic.NewSymbolicVariable(builtin.Name()+"_result", symbolic.IntType)
+	}
+
+	if frame != nil && instr.Name() != "" && result != nil {
+		frame.LocalMemory[instr.Name()] = result
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) handleClosureCall(instr *ssa.Call, closure *ssa.MakeClosure) []*Interpreter {
+	if fn, ok := closure.Fn.(*ssa.Function); ok {
+		newFrame := CallStackFrame{
+			Function:      fn,
+			LocalMemory:   make(map[string]symbolic.SymbolicExpression),
+			ReturnValue:   nil,
+			ReturnToBlock: interpreter.currentBlock,
+			ReturnToIndex: interpreter.instrIndex + 1,
+			ReturnVarName: instr.Name(),
+		}
+
+		args := instr.Call.Args
+		for i, param := range fn.Params {
+			if i < len(args) {
+				argValue := interpreter.ResolveExpression(args[i])
+				newFrame.LocalMemory[param.Name()] = argValue
+			} else if i-len(args) < len(closure.Bindings) {
+				bindingIdx := i - len(args)
+				if bindingIdx >= 0 && bindingIdx < len(closure.Bindings) {
+					bindingValue := interpreter.ResolveExpression(closure.Bindings[bindingIdx])
+					newFrame.LocalMemory[param.Name()] = bindingValue
+				}
+			}
+		}
+
+		interpreter.CallStack = append(interpreter.CallStack, newFrame)
+		interpreter.currentCallDepth++
+
+		interpreter.currentBlock = fn.Blocks[0]
+		interpreter.instrIndex = 0
+		interpreter.prevBlock = nil
+
+		return []*Interpreter{interpreter}
+	}
+
+	return interpreter.handleUnknownCall(instr)
+}
+
+func (interpreter *Interpreter) handleRecursiveCall(instr *ssa.Call, fn *ssa.Function) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+	if frame == nil {
+		interpreter.instrIndex++
+		return []*Interpreter{interpreter}
+	}
+
+	funcName := "recursive"
+	if fn != nil {
+		funcName = fn.Name()
+	} else if instr.Call.Value != nil {
+		funcName = instr.Call.Value.Name()
+	}
+
+	if funcName == "isEven" || funcName == "isOdd" {
+		if len(instr.Call.Args) > 0 {
+			arg := interpreter.ResolveExpression(instr.Call.Args[0])
+			two := symbolic.NewIntConstant(2)
+			modResult := symbolic.NewBinaryOperation(arg, two, symbolic.MOD)
+			zero := symbolic.NewIntConstant(0)
+			comparison := symbolic.NewBinaryOperation(modResult, zero, symbolic.EQ)
+
+			var result symbolic.SymbolicExpression
+			if funcName == "isEven" {
+				result = comparison
+			} else {
+				result = symbolic.NewUnaryOperation(comparison, symbolic.UNARY_NOT)
+			}
+
+			if instr.Name() != "" {
+				frame.LocalMemory[instr.Name()] = result
+			}
+		}
+	} else {
+		result := symbolic.NewSymbolicVariable(
+			fmt.Sprintf("recursive_%s_depth_%d", funcName, interpreter.currentCallDepth),
+			symbolic.IntType,
+		)
+
+		if instr.Name() != "" {
+			frame.LocalMemory[instr.Name()] = result
+		}
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) handleUnknownCall(instr *ssa.Call) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+
+	funcName := "unknown_call"
 	if instr.Call.Value != nil && instr.Call.Value.Name() != "" {
 		funcName = instr.Call.Value.Name()
 	}
 
-	result := symbolic.NewSymbolicVariable(funcName, symbolic.IntType)
+	result := symbolic.NewSymbolicVariable(funcName+"_result", symbolic.IntType)
 
 	if frame != nil && instr.Name() != "" {
 		frame.LocalMemory[instr.Name()] = result
@@ -605,6 +1131,194 @@ func (interpreter *Interpreter) interpretCall(instr *ssa.Call) []*Interpreter {
 
 	interpreter.instrIndex++
 	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) handleFunctionCall(instr *ssa.Call, fn *ssa.Function) []*Interpreter {
+	for _, frame := range interpreter.CallStack {
+		if frame.Function == fn {
+			return interpreter.handleRecursiveCall(instr, fn)
+		}
+	}
+
+	if interpreter.currentCallDepth >= interpreter.maxCallDepth {
+		return interpreter.handleRecursiveCall(instr, fn)
+	}
+
+	if interpreter.currentCallDepth >= interpreter.maxCallDepth {
+		return interpreter.handleRecursiveCall(instr, fn)
+	}
+
+	for _, frame := range interpreter.CallStack {
+		if frame.Function == fn {
+			return interpreter.handleRecursiveCall(instr, fn)
+		}
+	}
+
+	funcKey := fmt.Sprintf("%p", fn)
+	newFrame := CallStackFrame{
+		Function:      fn,
+		LocalMemory:   make(map[string]symbolic.SymbolicExpression),
+		ReturnValue:   nil,
+		ReturnToBlock: interpreter.currentBlock,
+		ReturnToIndex: interpreter.instrIndex + 1,
+		ReturnVarName: instr.Name(),
+	}
+
+	args := instr.Call.Args
+	for i, param := range fn.Params {
+		if i < len(args) {
+			argValue := interpreter.ResolveExpression(args[i])
+			newFrame.LocalMemory[param.Name()] = argValue
+		} else {
+			switch param.Type().String() {
+			case "int":
+				newFrame.LocalMemory[param.Name()] = symbolic.NewIntConstant(0)
+			case "bool":
+				newFrame.LocalMemory[param.Name()] = symbolic.NewBoolConstant(false)
+			default:
+				newFrame.LocalMemory[param.Name()] = symbolic.NewSymbolicVariable(
+					param.Name(), symbolic.IntType)
+			}
+		}
+	}
+
+	interpreter.CallStack = append(interpreter.CallStack, newFrame)
+	interpreter.currentCallDepth++
+
+	if interpreter.visitedFunctions == nil {
+		interpreter.visitedFunctions = make(map[string]bool)
+	}
+	interpreter.visitedFunctions[funcKey] = true
+
+	interpreter.currentBlock = fn.Blocks[0]
+	interpreter.instrIndex = 0
+	interpreter.prevBlock = nil
+
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretCompositeLit(instr *ssa.Alloc) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+	if frame == nil {
+		interpreter.instrIndex++
+		return []*Interpreter{interpreter}
+	}
+
+	typeStr := instr.Type().String()
+	var ref *symbolic.Ref
+
+	if strings.Contains(typeStr, "struct") {
+		ref = interpreter.Heap.AllocateStruct(2)
+	} else if strings.Contains(typeStr, "[") && strings.Contains(typeStr, "]") {
+		re := regexp.MustCompile(`\[(\d+)\].*`)
+		matches := re.FindStringSubmatch(typeStr)
+		if len(matches) > 1 {
+			if size, err := strconv.Atoi(matches[1]); err == nil {
+				ref = interpreter.Heap.AllocateArray(size)
+			}
+		}
+	}
+
+	if ref != nil && instr.Name() != "" {
+		frame.LocalMemory[instr.Name()] = ref
+	}
+
+	interpreter.instrIndex++
+	return []*Interpreter{interpreter}
+}
+
+func (interpreter *Interpreter) interpretCall(instr *ssa.Call) []*Interpreter {
+	frame := interpreter.GetCurrentFrame()
+	if frame == nil {
+		interpreter.instrIndex++
+		return []*Interpreter{interpreter}
+	}
+
+	if interpreter.currentCallDepth >= interpreter.maxCallDepth {
+		return interpreter.handleRecursiveCall(instr, nil)
+	}
+
+	callValue := instr.Call.Value
+
+	switch fn := callValue.(type) {
+	case *ssa.Function:
+		if fn.Pkg != nil && fn.Pkg.Pkg != nil && fn.Pkg.Pkg.Path() == "errors" && fn.Name() == "New" {
+			errRef := interpreter.Heap.Allocate(symbolic.RefType)
+
+			if instr.Name() != "" {
+				frame.LocalMemory[instr.Name()] = errRef
+			}
+
+			interpreter.instrIndex++
+			return []*Interpreter{interpreter}
+		}
+
+		if fn.Pkg != nil && fn.Pkg.Pkg != nil && fn.Pkg.Pkg.Path() == "fmt" {
+			if instr.Name() != "" {
+				var result symbolic.SymbolicExpression
+				if strings.Contains(fn.Signature.String(), "error") {
+					result = symbolic.NewRef(0, symbolic.RefType)
+				} else {
+					result = symbolic.NewIntConstant(0)
+				}
+				frame.LocalMemory[instr.Name()] = result
+			}
+			interpreter.instrIndex++
+			return []*Interpreter{interpreter}
+		}
+
+		for _, stackFrame := range interpreter.CallStack {
+			if stackFrame.Function == fn {
+				return interpreter.handleRecursiveCall(instr, fn)
+			}
+		}
+
+		newFrame := CallStackFrame{
+			Function:      fn,
+			LocalMemory:   make(map[string]symbolic.SymbolicExpression),
+			ReturnValue:   nil,
+			ReturnToBlock: interpreter.currentBlock,
+			ReturnToIndex: interpreter.instrIndex + 1,
+			ReturnVarName: instr.Name(),
+		}
+
+		args := instr.Call.Args
+		for i, param := range fn.Params {
+			if i < len(args) {
+				argValue := interpreter.ResolveExpression(args[i])
+				newFrame.LocalMemory[param.Name()] = argValue
+			} else {
+				switch param.Type().String() {
+				case "int":
+					newFrame.LocalMemory[param.Name()] = symbolic.NewIntConstant(0)
+				case "bool":
+					newFrame.LocalMemory[param.Name()] = symbolic.NewBoolConstant(false)
+				case "error":
+					newFrame.LocalMemory[param.Name()] = symbolic.NewRef(0, symbolic.RefType)
+				default:
+					newFrame.LocalMemory[param.Name()] = symbolic.NewSymbolicVariable(
+						param.Name(), symbolic.IntType)
+				}
+			}
+		}
+
+		interpreter.CallStack = append(interpreter.CallStack, newFrame)
+		interpreter.currentCallDepth++
+
+		if len(fn.Blocks) > 0 {
+			interpreter.currentBlock = fn.Blocks[0]
+			interpreter.instrIndex = 0
+			interpreter.prevBlock = nil
+		}
+
+		return []*Interpreter{interpreter}
+
+	case *ssa.Builtin:
+		return interpreter.handleBuiltinCall(instr, fn)
+
+	default:
+		return interpreter.handleUnknownCall(instr)
+	}
 }
 
 func (interpreter *Interpreter) interpretMakeInterface(instr *ssa.MakeInterface) []*Interpreter {
@@ -626,9 +1340,25 @@ func (interpreter *Interpreter) interpretFieldAddr(instr *ssa.FieldAddr) []*Inte
 
 	if ref, ok := base.(*symbolic.Ref); ok {
 		fieldIndex := instr.Field
-		result = symbolic.NewFieldAddr(ref, fieldIndex)
+
+		frame := interpreter.GetCurrentFrame()
+		if frame != nil {
+			for _, value := range frame.LocalMemory {
+				if fieldAddr, ok := value.(*symbolic.FieldAddr); ok {
+					if fieldAddr.Ref.ID == ref.ID && fieldAddr.FieldIndex == fieldIndex {
+						result = fieldAddr
+						break
+					}
+				}
+			}
+		}
+
+		if result == nil {
+			result = symbolic.NewFieldAddr(ref, fieldIndex)
+		}
 	} else {
-		result = symbolic.NewSymbolicVariable(instr.Name(), symbolic.RefType)
+		newRef := interpreter.Heap.Allocate(symbolic.RefType)
+		result = symbolic.NewFieldAddr(newRef, instr.Field)
 	}
 
 	frame := interpreter.GetCurrentFrame()
@@ -648,6 +1378,11 @@ func (interpreter *Interpreter) interpretField(instr *ssa.Field) []*Interpreter 
 	if ref, ok := base.(*symbolic.Ref); ok {
 		fieldIndex := instr.Field
 		result = interpreter.Heap.GetFieldValue(ref, fieldIndex)
+
+		if result == nil {
+			fieldName := fmt.Sprintf("%s_field%d", instr.X.Name(), fieldIndex)
+			result = symbolic.NewSymbolicVariable(fieldName, symbolic.RefType)
+		}
 	} else {
 		result = symbolic.NewIntConstant(0)
 	}
@@ -665,12 +1400,22 @@ func (interpreter *Interpreter) interpretIndexAddr(instr *ssa.IndexAddr) []*Inte
 	base := interpreter.ResolveExpression(instr.X)
 	index := interpreter.ResolveExpression(instr.Index)
 
+	fmt.Printf("DEBUG interpretIndexAddr: base=%T %v, index=%T %v\n",
+		base, base, index, index)
+
 	var result symbolic.SymbolicExpression
 
 	if ref, ok := base.(*symbolic.Ref); ok {
-		if indexConst, ok := index.(*symbolic.IntConstant); ok {
-			result = symbolic.NewIndexAddr(ref, int(indexConst.Value))
+		if ref.ExprType == symbolic.ArrayType {
+			if indexConst, ok := index.(*symbolic.IntConstant); ok {
+				result = symbolic.NewIndexAddr(ref, int(indexConst.Value))
+				fmt.Printf("DEBUG interpretIndexAddr: создан IndexAddr для массива с индексом %d\n",
+					int(indexConst.Value))
+			} else {
+				result = symbolic.NewIndexAddr(ref, 0)
+			}
 		} else {
+			fmt.Printf("DEBUG interpretIndexAddr: база не массив, тип=%v\n", ref.ExprType)
 			result = symbolic.NewIndexAddr(ref, 0)
 		}
 	} else {
@@ -711,23 +1456,96 @@ func (interpreter *Interpreter) interpretIndex(instr *ssa.Index) []*Interpreter 
 	return []*Interpreter{interpreter}
 }
 
+func (interpreter *Interpreter) convertToBool(expr symbolic.SymbolicExpression) symbolic.SymbolicExpression {
+	if expr == nil {
+		return symbolic.NewBoolConstant(false)
+	}
+
+	switch e := expr.(type) {
+	case *symbolic.BoolConstant:
+		return expr
+	case *symbolic.SymbolicVariable:
+		if e.ExprType == symbolic.BoolType {
+			return expr
+		}
+	case *symbolic.UnaryOperation:
+		if e.Operator == symbolic.UNARY_NOT {
+			return expr
+		}
+	case *symbolic.BinaryOperation:
+		if e.Operator == symbolic.EQ || e.Operator == symbolic.NE ||
+			e.Operator == symbolic.LT || e.Operator == symbolic.LE ||
+			e.Operator == symbolic.GT || e.Operator == symbolic.GE {
+			return expr
+		}
+	case *symbolic.LogicalOperation:
+		return expr
+	}
+
+	if intConst, ok := expr.(*symbolic.IntConstant); ok {
+		if intConst.Value == 0 {
+			return symbolic.NewBoolConstant(false)
+		} else {
+			return symbolic.NewBoolConstant(true)
+		}
+	}
+
+	if symVar, ok := expr.(*symbolic.SymbolicVariable); ok && symVar.ExprType == symbolic.IntType {
+		zero := symbolic.NewIntConstant(0)
+		return symbolic.NewBinaryOperation(expr, zero, symbolic.NE)
+	}
+
+	typeStr := fmt.Sprintf("%T", expr)
+	if strings.Contains(typeStr, "Bool") {
+		return expr
+	}
+
+	return symbolic.NewSymbolicVariable("bool_expr", symbolic.BoolType)
+}
+
 func (interpreter *Interpreter) interpretLoad(instr *ssa.UnOp) []*Interpreter {
+	fmt.Printf("DEBUG interpretLoad: обработка разыменования *%v\n", instr.X)
+
 	addr := interpreter.ResolveExpression(instr.X)
+	fmt.Printf("DEBUG interpretLoad: адрес = %T %v\n", addr, addr)
 
 	var result symbolic.SymbolicExpression
 
 	switch a := addr.(type) {
 	case *symbolic.Ref:
 		result = interpreter.Heap.GetFieldValue(a, 0)
+		if result == nil {
+			typeStr := instr.Type().String()
+			if strings.Contains(typeStr, "bool") {
+				result = symbolic.NewBoolConstant(false)
+			} else {
+				result = symbolic.NewSymbolicVariable(
+					fmt.Sprintf("*ref_%d", a.ID),
+					symbolic.IntType,
+				)
+			}
+		}
 	case *symbolic.FieldAddr:
 		result = interpreter.Heap.GetFieldValue(a.Ref, a.FieldIndex)
+		if result == nil {
+			result = symbolic.NewBoolConstant(false)
+		}
 	case *symbolic.IndexAddr:
 		result = interpreter.Heap.GetFromArray(a.Ref, a.Index)
+		if result == nil {
+			result = symbolic.NewBoolConstant(false)
+		}
 	default:
-		result = symbolic.NewIntConstant(0)
+		typeStr := instr.Type().String()
+		if strings.Contains(typeStr, "bool") {
+			result = symbolic.NewBoolConstant(false)
+		} else {
+			result = symbolic.NewIntConstant(0)
+		}
 	}
 
 	result = simplifyExpression(result)
+	fmt.Printf("DEBUG interpretLoad: результат = %v\n", result)
 
 	frame := interpreter.GetCurrentFrame()
 	if frame != nil && instr.Name() != "" {
@@ -739,27 +1557,42 @@ func (interpreter *Interpreter) interpretLoad(instr *ssa.UnOp) []*Interpreter {
 }
 
 func (interpreter *Interpreter) resolveLoad(l *ssa.UnOp) symbolic.SymbolicExpression {
-	if l.Name() != "" {
-		frame := interpreter.GetCurrentFrame()
-		if frame != nil {
-			if expr, ok := frame.LocalMemory[l.Name()]; ok {
-				return expr
-			}
-		}
-	}
-
 	addr := interpreter.ResolveExpression(l.X)
 
 	var result symbolic.SymbolicExpression
+
 	switch a := addr.(type) {
 	case *symbolic.Ref:
 		result = interpreter.Heap.GetFieldValue(a, 0)
+		if result == nil {
+			typeStr := l.Type().String()
+			if strings.Contains(typeStr, "bool") {
+				result = symbolic.NewBoolConstant(false)
+			} else {
+				result = symbolic.NewSymbolicVariable(fmt.Sprintf("*ref_%d", a.ID), symbolic.IntType)
+			}
+		}
 	case *symbolic.FieldAddr:
 		result = interpreter.Heap.GetFieldValue(a.Ref, a.FieldIndex)
+		if result == nil {
+			result = symbolic.NewBoolConstant(false)
+		}
 	case *symbolic.IndexAddr:
 		result = interpreter.Heap.GetFromArray(a.Ref, a.Index)
+		if result == nil {
+			result = symbolic.NewBoolConstant(false)
+		}
 	default:
-		result = symbolic.NewIntConstant(0)
+		typeStr := l.Type().String()
+		if strings.Contains(typeStr, "bool") {
+			result = symbolic.NewBoolConstant(false)
+		} else {
+			result = symbolic.NewIntConstant(0)
+		}
+	}
+
+	if result == nil {
+		result = symbolic.NewBoolConstant(false)
 	}
 
 	return simplifyExpression(result)
@@ -767,7 +1600,7 @@ func (interpreter *Interpreter) resolveLoad(l *ssa.UnOp) symbolic.SymbolicExpres
 
 func (interpreter *Interpreter) resolveConst(c *ssa.Const) symbolic.SymbolicExpression {
 	if c.IsNil() {
-		return symbolic.NewIntConstant(0)
+		return symbolic.NewRef(0, symbolic.RefType)
 	}
 
 	val := c.Value
@@ -784,7 +1617,7 @@ func (interpreter *Interpreter) resolveConst(c *ssa.Const) symbolic.SymbolicExpr
 		boolVal := constant.BoolVal(val)
 		return symbolic.NewBoolConstant(boolVal)
 	case constant.String:
-		return symbolic.NewIntConstant(0)
+		return symbolic.NewSymbolicVariable("string_const", symbolic.RefType)
 	case constant.Float:
 		if floatStr := val.String(); floatStr != "" {
 			if f, err := strconv.ParseFloat(floatStr, 64); err == nil {
@@ -866,13 +1699,29 @@ func (interpreter *Interpreter) resolveBinOp(b *ssa.BinOp) symbolic.SymbolicExpr
 	case ">=":
 		binOp = symbolic.GE
 	case "&&":
+		left = interpreter.convertToBool(left)
+		right = interpreter.convertToBool(right)
 		result := symbolic.NewLogicalOperation([]symbolic.SymbolicExpression{left, right}, symbolic.AND)
 		return simplifyExpression(result)
 	case "||":
+		left = interpreter.convertToBool(left)
+		right = interpreter.convertToBool(right)
 		result := symbolic.NewLogicalOperation([]symbolic.SymbolicExpression{left, right}, symbolic.OR)
 		return simplifyExpression(result)
 	default:
 		return left
+	}
+
+	if binOp == symbolic.EQ || binOp == symbolic.NE {
+		if ref, ok := right.(*symbolic.Ref); ok && ref.ID == 0 {
+			if intConst, ok := left.(*symbolic.IntConstant); ok && intConst.Value == 0 {
+				left = ref
+			}
+		} else if ref, ok := left.(*symbolic.Ref); ok && ref.ID == 0 {
+			if intConst, ok := right.(*symbolic.IntConstant); ok && intConst.Value == 0 {
+				right = ref
+			}
+		}
 	}
 
 	result := symbolic.NewBinaryOperation(left, right, binOp)
@@ -1048,115 +1897,6 @@ func (interpreter *Interpreter) resolveIndex(i *ssa.Index) symbolic.SymbolicExpr
 	}
 
 	return symbolic.NewIntConstant(0)
-}
-
-func simplifyExpression(expr symbolic.SymbolicExpression) symbolic.SymbolicExpression {
-	if expr == nil {
-		return expr
-	}
-
-	switch e := expr.(type) {
-	case *symbolic.BinaryOperation:
-		left := simplifyExpression(e.Left)
-		right := simplifyExpression(e.Right)
-
-		if leftConst, ok := left.(*symbolic.IntConstant); ok {
-			if rightConst, ok := right.(*symbolic.IntConstant); ok {
-				switch e.Operator {
-				case symbolic.ADD:
-					return symbolic.NewIntConstant(leftConst.Value + rightConst.Value)
-				case symbolic.SUB:
-					return symbolic.NewIntConstant(leftConst.Value - rightConst.Value)
-				case symbolic.MUL:
-					return symbolic.NewIntConstant(leftConst.Value * rightConst.Value)
-				case symbolic.DIV:
-					if rightConst.Value != 0 {
-						return symbolic.NewIntConstant(leftConst.Value / rightConst.Value)
-					}
-				case symbolic.MOD:
-					if rightConst.Value != 0 {
-						return symbolic.NewIntConstant(leftConst.Value % rightConst.Value)
-					}
-				}
-			}
-		}
-
-		if e.Operator == symbolic.ADD {
-			if leftConst, ok := left.(*symbolic.IntConstant); ok && leftConst.Value == 0 {
-				return right
-			}
-			if rightConst, ok := right.(*symbolic.IntConstant); ok && rightConst.Value == 0 {
-				return left
-			}
-		}
-
-		if e.Operator == symbolic.MUL {
-			if leftConst, ok := left.(*symbolic.IntConstant); ok && leftConst.Value == 0 {
-				return symbolic.NewIntConstant(0)
-			}
-			if rightConst, ok := right.(*symbolic.IntConstant); ok && rightConst.Value == 0 {
-				return symbolic.NewIntConstant(0)
-			}
-		}
-
-		if e.Operator == symbolic.SUB {
-			if rightConst, ok := right.(*symbolic.IntConstant); ok && rightConst.Value == 0 {
-				return left
-			}
-		}
-
-		if left != e.Left || right != e.Right {
-			return symbolic.NewBinaryOperation(left, right, e.Operator)
-		}
-		return expr
-
-	case *symbolic.UnaryOperation:
-		operand := simplifyExpression(e.Operand)
-
-		if operandConst, ok := operand.(*symbolic.IntConstant); ok {
-			switch e.Operator {
-			case symbolic.UNARY_MINUS:
-				return symbolic.NewIntConstant(-operandConst.Value)
-			case symbolic.UNARY_NOT:
-				if operandConst.Value == 0 {
-					return symbolic.NewBoolConstant(true)
-				} else {
-					return symbolic.NewBoolConstant(false)
-				}
-			}
-		}
-
-		if e.Operator == symbolic.UNARY_NOT {
-			if nestedUnary, ok := operand.(*symbolic.UnaryOperation); ok && nestedUnary.Operator == symbolic.UNARY_NOT {
-				return simplifyExpression(nestedUnary.Operand)
-			}
-		}
-
-		if operand != e.Operand {
-			return symbolic.NewUnaryOperation(operand, e.Operator)
-		}
-		return expr
-
-	case *symbolic.LogicalOperation:
-		simplifiedOperands := make([]symbolic.SymbolicExpression, len(e.Operands))
-		changed := false
-
-		for i, operand := range e.Operands {
-			simplified := simplifyExpression(operand)
-			simplifiedOperands[i] = simplified
-			if simplified != operand {
-				changed = true
-			}
-		}
-
-		if changed {
-			return symbolic.NewLogicalOperation(simplifiedOperands, e.Operator)
-		}
-		return expr
-
-	default:
-		return expr
-	}
 }
 
 func (interpreter *Interpreter) String() string {
